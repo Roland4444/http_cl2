@@ -1074,23 +1074,31 @@ mod tests {
 async fn test_pull_messages_prod_conract4_approval_dump__() -> anyhow::Result<()> {
     let webhook_chat = webhook_base_prod();
     let webhook_disk_url = webhook_disk();
-
-    // 1. Последний ID в чате CONTRACT_4_APPROVAL
-    let id = http_Proc::get_last_id_for_collab(
+    let col =  Collab::PAYMENTS;//Collab::PAYMENTS;
+    let start_date = chrono::DateTime::parse_from_rfc3339("2026-11-23T00:00:00+03:00")?;
+    let end_date   = chrono::DateTime::parse_from_rfc3339("2026-11-24T00:00:00+03:00")?;
+    let collabs = vec![
         Collab::CONTRACT_4_APPROVAL,
+        Collab::CONTRACT_ARCHIVE,
+        Collab::PAYMENTS,
+        // добавь нужные
+    ];
+    // 1. Последний ID в чате PAYMENTS
+    let id = http_Proc::get_last_id_for_collab(
+        col,
         Client::new(),
         webhook_chat.as_str(),
     )
     .await
     .unwrap();
-    println!("\nLAST ID IN CONTRACT_4_APPROVAL: {}\n", id);
+    println!("\nLAST ID IN PAYMENTS: {}\n", id);
 
     let limit = 1200u32;
 
     let dialog_id = CHATS_ID
-        .get(&Collab::CONTRACT_4_APPROVAL)
+        .get(&col)
         .copied()
-        .expect("CONTRACT_4_APPROVAL not found");
+        .expect("COLLAB not found!!!!!!");
 
     // 2. Тянем сообщения. map_err нужен, потому что pull_messages_raw
     //    возвращает Box<dyn std::error::Error> (без Send + Sync),
@@ -1114,30 +1122,26 @@ async fn test_pull_messages_prod_conract4_approval_dump__() -> anyhow::Result<()
 
     // 3. Сохраняем полный дамп (как в исходном тесте)
     std::fs::write(
-        format!("CONTRACT_4_APPROVAL_last{}_extracted.json", limit),
+        format!("{}{}_extracted.json", col.title(), limit),
         serde_json::to_string_pretty(&messages)?,
     )?;
     std::fs::write(
-        format!("CONTRACT_4_APPROVAL_last{}_extracted_FULL.json", limit),
+        format!("{}_last{}_extracted_FULL.json", col.title(), limit),
         serde_json::to_string_pretty(&json_value)?,
     )?;
 
     // 4. Фильтр по дате: 27.10.2026 — 11.11.2026 включительно (Москва, +03:00)
-    let start_date = chrono::DateTime::parse_from_rfc3339("2026-10-27T00:00:00+03:00")?;
-    let end_date = chrono::DateTime::parse_from_rfc3339("2026-11-11T23:59:59+03:00")?;
+
 
     let filtered: Vec<ExtractedMessage> = messages
         .into_iter()
         .filter(|msg| msg.date >= start_date && msg.date <= end_date)
         .collect();
 
-    println!(
-        "Отфильтровано по дате (27.10 - 11.11): {} сообщений",
-        filtered.len()
-    );
-
+    println!(        "Отфильтровано по дате ({} - {}): {} сообщений",start_date, end_date,        filtered.len()    );
+    let path_ = format!("{}_filtered.json", col.title());
     std::fs::write(
-        "CONTRACT_4_APPROVAL_filtered.json",
+        path_,
         serde_json::to_string_pretty(&filtered)?,
     )?;
 
@@ -1187,6 +1191,213 @@ async fn test_pull_messages_prod_conract4_approval_dump__() -> anyhow::Result<()
 
 #[tokio::test]
 #[ignore = "требует реальный webhook и доступ к Bitrix24"]
+async fn test_pull_messages_prod_collabs_dump_foreach() -> anyhow::Result<()> {
+    let webhook_chat = webhook_base_prod();
+    let webhook_disk_url = webhook_disk();
+
+    let start_date = chrono::DateTime::parse_from_rfc3339(        "2026-11-24T00:00:00+03:00"    )?;
+
+    let end_date = chrono::DateTime::parse_from_rfc3339(          "2026-11-25T00:00:00+03:00"    )?;
+
+    let collabs = vec![
+        Collab::CONTRACT_4_APPROVAL,
+        Collab::CONTRACT_ARCHIVE,
+        Collab::PAYMENTS,
+        // Добавляй остальные коллабы сюда
+    ];
+
+    let limit = 1200u32;
+    let client = Client::new();
+
+    let mut total_downloaded = 0u32;
+    let mut total_failed = 0u32;
+    let mut total_messages = 0usize;
+    let mut failed_collabs = 0u32;
+
+    for col in collabs {
+        println!(
+            "\n========================================"
+        );
+        println!("COLLAB: {}", col.title());
+        println!(
+            "========================================\n"
+        );
+
+        // 1. Получаем последний ID сообщения
+        let id = match http_Proc::get_last_id_for_collab(
+            col,
+            client.clone(),
+            webhook_chat.as_str(),
+        )
+        .await
+        {
+            Ok(id) => id,
+            Err(e) => {
+                eprintln!(
+                    "Ошибка получения LAST ID для {}: {:?}",
+                    col.title(),
+                    e
+                );
+                failed_collabs += 1;
+                continue;
+            }
+        };
+
+        println!("LAST ID IN {}: {}", col.title(), id);
+
+        let dialog_id = match CHATS_ID.get(&col).copied() {
+            Some(id) => id,
+            None => {
+                eprintln!(
+                    "COLLAB {} not found in CHATS_ID",
+                    col.title()
+                );
+                failed_collabs += 1;
+                continue;
+            }
+        };
+
+        // 2. Выгружаем сообщения
+        let json_value = match http_Proc::pull_messages_raw(
+            client.clone(),
+            webhook_chat.as_str(),
+            dialog_id,
+            (id + 2) as i64,
+            limit,
+        )
+        .await
+        {
+            Ok(value) => value,
+            Err(e) => {
+                eprintln!(
+                    "Ошибка pull_messages_raw для {}: {}",
+                    col.title(),
+                    e
+                );
+                failed_collabs += 1;
+                continue;
+            }
+        };
+
+        let messages =
+            http_Proc::extract_messages_from_json(&json_value);
+
+        println!("Извлечено {} сообщений", messages.len());
+
+        for msg in &messages {
+            println!("{:?}", msg);
+        }
+
+        // 3. Сохраняем полный дамп
+        std::fs::write(
+            format!("{}{}_extracted.json", col.title(), limit),
+            serde_json::to_string_pretty(&messages)?,
+        )?;
+
+        std::fs::write(
+            format!(
+                "{}_last{}_extracted_FULL.json",
+                col.title(),
+                limit
+            ),
+            serde_json::to_string_pretty(&json_value)?,
+        )?;
+
+        // 4. Фильтруем сообщения по дате
+        let filtered: Vec<ExtractedMessage> = messages
+            .into_iter()
+            .filter(|msg| {
+                msg.date >= start_date && msg.date < end_date
+            })
+            .collect();
+
+        println!(
+            "Отфильтровано по дате ({} — {}): {} сообщений",
+            start_date,
+            end_date,
+            filtered.len()
+        );
+
+        total_messages += filtered.len();
+
+        std::fs::write(
+            format!("{}_filtered.json", col.title()),
+            serde_json::to_string_pretty(&filtered)?,
+        )?;
+
+        // 5. Создаём отдельную папку для коллабы
+        let dir = std::path::Path::new("downloads_filtered")
+            .join(col.title());
+
+        tokio::fs::create_dir_all(&dir).await?;
+
+        let mut downloaded = 0u32;
+        let mut failed = 0u32;
+
+        // 6. Скачиваем вложения
+        for msg in &filtered {
+            if msg.attaches.is_empty() {
+                continue;
+            }
+
+            println!(
+                "[{}] Сообщение ID::{} от {} имеет {} вложений",
+                col.title(),
+                msg.id,
+                msg.date,
+                msg.attaches.len()
+            );
+
+            for &file_id in &msg.attaches {
+                match http_Proc::download_disk_file(
+                    webhook_disk_url.as_str(),
+                    file_id as u64,
+                    &dir,
+                )
+                .await
+                {
+                    Ok(path) => {
+                        println!("  ✓ Скачан: {}", path.display());
+                        downloaded += 1;
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "  ✗ Ошибка скачивания ID::{}: {}",
+                            file_id,
+                            e
+                        );
+                        failed += 1;
+                    }
+                }
+            }
+        }
+
+        total_downloaded += downloaded;
+        total_failed += failed;
+
+        println!("\nИтог по {}:", col.title());
+        println!("  Сообщений: {}", filtered.len());
+        println!("  Скачано файлов: {}", downloaded);
+        println!("  Ошибок скачивания: {}", failed);
+    }
+
+    // 7. Общая статистика
+    println!("\n========================================");
+    println!("ОБЩИЙ ИТОГ ПО ВСЕМ COLLABS");
+    println!("========================================");
+    println!("Сообщений за период: {}", total_messages);
+    println!("Скачано файлов: {}", total_downloaded);
+    println!("Ошибок скачивания: {}", total_failed);
+    println!("Ошибок получения коллаб: {}", failed_collabs);
+    println!("========================================\n");
+
+    Ok(())
+}
+
+
+
+#[tokio::test]
+#[ignore = "требует реальный webhook и доступ к Bitrix24"]
 async fn test_pull_messages_prod_multi_collab_dump() -> anyhow::Result<()> {
     let webhook_chat = webhook_base_prod();
     let webhook_disk_url = webhook_disk();
@@ -1196,13 +1407,11 @@ async fn test_pull_messages_prod_multi_collab_dump() -> anyhow::Result<()> {
         Collab::CONTRACT_4_APPROVAL,
         Collab::CONTRACT_ARCHIVE,
         Collab::PAYMENTS,
-
         // добавь нужные
     ];
 
-    // Фильтр по дате: 27.10.2026 — 11.11.2026 включительно (Москва, +03:00)
-    let start_date = chrono::DateTime::parse_from_rfc3339("2026-11-13T00:00:00+03:00")?;
-    let end_date   = chrono::DateTime::parse_from_rfc3339("2026-11-16T10:59:59+03:00")?;
+    let start_date = chrono::DateTime::parse_from_rfc3339("2026-11-20T00:00:00+03:00")?;
+    let end_date   = chrono::DateTime::parse_from_rfc3339("2026-11-23T00:00:00+03:00")?;
 
     // Общая папка для всех вложений
     let dir = std::path::Path::new("downloads_filtered");
@@ -1210,8 +1419,8 @@ async fn test_pull_messages_prod_multi_collab_dump() -> anyhow::Result<()> {
 
     let limit = 1200u32;
 
-    let mut total_messages   = 0usize;
-    let mut total_filtered   = 0usize;
+    let mut total_messages = 0usize;
+    let mut total_filtered = 0usize;
     let mut total_downloaded = 0u32;
     let mut total_failed     = 0u32;
 
@@ -1270,7 +1479,7 @@ async fn test_pull_messages_prod_multi_collab_dump() -> anyhow::Result<()> {
             .filter(|msg| msg.date >= start_date && msg.date <= end_date)
             .collect();
         total_filtered += filtered.len();
-        println!("Попали в диапазон 27.10 - 11.11: {}", filtered.len());
+        println!("Попали в диапазон {} - {}: {}", start_date, end_date, filtered.len());
 
         // 4. Сохраняем по каждому коллабу отдельный дамп
         let prefix = format!("{:?}", collab);

@@ -915,6 +915,61 @@ pub async fn export_smart_process_to_file(
 }
 
 
+#[derive(Debug)]
+struct Company {
+    id: String,
+    title: String,
+}
+
+
+async fn fetch_companies(webhook_base: &str) -> Result<Vec<Value>, Box<dyn std::error::Error>> {
+    let url = format!(
+        "{}/crm.company.list.json", 
+        webhook_base.trim_end_matches('/')
+    );
+
+    let client = Client::new();
+    let mut all_companies = Vec::new();
+    let mut start: i64 = 0;
+
+    loop {
+        let payload = json!({
+            // ["*"] означает "верни все доступные поля"
+            "SELECT": ["*"],
+            "ORDER":  { "DATE_CREATE": "DESC" },
+            "start":  start
+        });
+
+        let response = client.post(&url).json(&payload).send().await?;
+
+        if !response.status().is_success() {
+            return Err(format!("HTTP error: {}", response.status()).into());
+        }
+
+        let body: Value = response.json().await?;
+
+        let companies = body
+            .get("result")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| format!("Не удалось найти 'result' в ответе: {}", body))?;
+
+        // Просто добавляем все сырые объекты в общий массив
+        all_companies.extend_from_slice(companies);
+
+        match body.get("next").and_then(|v| v.as_i64()) {
+            Some(next_start) => start = next_start,
+            None => break,
+        }
+    }
+
+    Ok(all_companies)
+}
+
+
+
+
+
+
 pub async fn export_smart_process_to_json(
     webhook_url: &str,
     entity_type_id: u64,
@@ -1444,6 +1499,9 @@ use std::println;
         });
     }
 
+
+
+
     #[test]
     fn test_target_msg(){
         let txt = "Согласовано";
@@ -1657,6 +1715,33 @@ async fn test_update_atom_rahman() {
     let departments = load_departments_from_file("deps.js").expect("Не удалось загрузить deps.js");
     let _ =update_user_departments(webhook.as_str(), id_user.as_str(), deps_user.as_str(), &departments).await;
 }
+
+
+
+#[tokio::test]
+async fn test_fetch_companies() -> Result<(), Box<dyn std::error::Error>> {
+    let webhook = get_webhook_("crm_webhook");
+
+
+    println!("[TEST] Запрос к Битрикс24 (полный дамп)...");
+    
+    let companies = fetch_companies(webhook.as_str()).await?;
+
+    println!("[TEST] Успех! Всего компаний: {}", companies.len());
+
+    // Сериализуем сырые JSON-объекты со всеми полями
+    let json_dump = serde_json::to_string_pretty(&companies)?;
+    
+    let file_name = "companies_full_dump.json";
+    std::fs::write(file_name, json_dump)?;
+    
+    println!("[TEST] Полный дамп сохранен в файл: {}", file_name);
+
+    assert!(!companies.is_empty(), "Список компаний пуст!");
+    
+    Ok(())
+}
+
 
 
 #[tokio::test]
