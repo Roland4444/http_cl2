@@ -823,6 +823,21 @@ mod tests {
     }
 
 
+    
+    #[test]
+    fn test_get_id_2() {
+        let mut pack = Pack::deserialize_from_file(ADD_DUMP).expect("msg");
+        
+        for p in pack.pack  {
+            println!("{}     {}  {}", p.id, p.last_name, p.name );
+        }
+        
+        // println!("{}", pack.to_string("\n".to_string()));
+        // assert_eq!(            1,            pack.get_id_by_fi("Цыбульский Сергей".to_string())                .expect("shit")        );
+    }
+
+
+
     #[test]
     fn test_show_active() {
         let mut pack = Pack::deserialize_from_file(ADD_DUMP).expect("msg");
@@ -1195,9 +1210,9 @@ async fn test_pull_messages_prod_collabs_dump_foreach() -> anyhow::Result<()> {
     let webhook_chat = webhook_base_prod();
     let webhook_disk_url = webhook_disk();
 
-    let start_date = chrono::DateTime::parse_from_rfc3339(        "2026-11-24T00:00:00+03:00"    )?;
+    let start_date = chrono::DateTime::parse_from_rfc3339(        "2026-11-23T00:00:00+03:00"    )?;
 
-    let end_date = chrono::DateTime::parse_from_rfc3339(          "2026-11-25T00:00:00+03:00"    )?;
+    let end_date = chrono::DateTime::parse_from_rfc3339(          "2026-11-24T00:00:00+03:00"    )?;
 
     let collabs = vec![
         Collab::CONTRACT_4_APPROVAL,
