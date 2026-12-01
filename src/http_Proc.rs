@@ -8,6 +8,7 @@ use reqwest;  // <-- Добавить это
 
 use tokio::io::AsyncWriteExt;
 use std::path::Path;
+use anyhow::{anyhow, bail };
 
 use reqwest::Client;
 use serde_json::{Value, json};
@@ -1452,8 +1453,354 @@ pub async fn update_user_with_file(
 
 
 
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {    spawn().await}
+
+
+
+
+
+async fn rest_request(
+    client: &Client,
+    webhook: &str,
+    method: &str,
+    params: Value,
+) -> Result<Value> {
+    let url = format!(
+        "{}/{}.json",
+        webhook.trim_end_matches('/'),
+        method
+    );
+
+    let response = client
+        .post(&url)
+        .json(&params)
+        .send()
+        .await
+        .map_err(|e| e.without_url())?;
+
+    let status = response.status();
+    let body: Value = response.json().await?;
+
+    if let Some(error) = body.get("error") {
+        bail!(
+            "{}: {} — {}",
+            method,
+            error,
+            body["error_description"]
+        );
+    }
+
+    if !status.is_success() {
+        bail!("{}: HTTP {}", method, status);
+    }
+
+    Ok(body)
+}
+
+
+// Получение всех запущенных бизнес-процессов
+pub async fn get_active_workflows(
+    webhook: &str,
+) -> Result<Vec<Value>> {
+    let client = Client::builder()
+        .timeout(Duration::from_secs(60))
+        .build()?;
+
+    let mut workflows = Vec::new();
+    let mut seen = HashSet::new();
+    let mut start = 0u64;
+
+    loop {
+        let response = rest_request(
+            &client,
+            webhook,
+            "bizproc.workflow.instances",
+            json!({
+                "SELECT": [
+                    "ID",
+                    "DOCUMENT_ID",
+                    "MODULE_ID",
+                    "ENTITY",
+                    "TEMPLATE_ID",
+                    "STARTED",
+                    "STARTED_BY",
+                    "MODIFIED",
+                    "OWNED_UNTIL"
+                ],
+                "ORDER": {
+                    "ID": "ASC"
+                },
+                "start": start
+            }),
+        )
+        .await?;
+
+        let items = response["result"]
+            .as_array()
+            .ok_or_else(|| {
+                anyhow!("Некорректный ответ: отсутствует result")
+            })?;
+
+        for item in items {
+            let id = item["ID"]
+                .as_str()
+                .ok_or_else(|| anyhow!("БП без ID"))?;
+
+            if seen.insert(id.to_owned()) {
+                workflows.push(item.clone());
+            }
+        }
+
+        println!(
+            "Получено БП: {} / {}",
+            workflows.len(),
+            response["total"]
+                .as_u64()
+                .unwrap_or(workflows.len() as u64)
+        );
+
+        match response["next"].as_u64() {
+            Some(next) if next > start => start = next,
+            Some(_) => bail!("Ошибка постраничной выборки"),
+            None => break,
+        }
+
+        tokio::time::sleep(
+            Duration::from_millis(500)
+        )
+        .await;
+    }
+
+    Ok(workflows)
+}
+
+
+
+
+pub async fn get_active_workflows_extended(
+    webhook: &str,
+) -> anyhow::Result<Vec<serde_json::Value>> {
+    use serde_json::{json, Value};
+    use std::collections::HashMap;
+    use std::time::Duration;
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(60))
+        .build()?;
+
+    let mut workflows = get_active_workflows(webhook).await?;
+
+    let mut templates: HashMap<u64, Value> = HashMap::new();
+    let mut documents: HashMap<(u64, u64), Value> = HashMap::new();
+    let mut entity_types: HashMap<u64, Value> = HashMap::new();
+
+    // Получаем названия смарт-процессов
+    let mut start = 0;
+
+    loop {
+        let response = rest_request(
+            &client,
+            webhook,
+            "crm.type.list",
+            json!({ "start": start }),
+        )
+        .await?;
+
+        if let Some(types) = response["result"]["types"].as_array() {
+            for item in types {
+                if let Some(id) = item["entityTypeId"].as_u64() {
+                    entity_types.insert(id, item["title"].clone());
+                }
+            }
+        }
+
+        match response["next"].as_u64() {
+            Some(next) if next > start => start = next,
+            Some(_) => anyhow::bail!("Ошибка пагинации crm.type.list"),
+            None => break,
+        }
+    }
+
+    let total = workflows.len();
+
+    for (index, workflow) in workflows.iter_mut().enumerate() {
+        let template_id = workflow["TEMPLATE_ID"]
+            .as_u64()
+            .or_else(|| {
+                workflow["TEMPLATE_ID"].as_str()?.parse().ok()
+            });
+
+        // Название шаблона БП
+        if let Some(id) = template_id {
+            if !templates.contains_key(&id) {
+                let response = rest_request(
+                    &client,
+                    webhook,
+                    "bizproc.workflow.template.list",
+                    json!({
+                        "SELECT": ["ID", "NAME"],
+                        "FILTER": { "ID": id }
+                    }),
+                )
+                .await?;
+
+                templates.insert(
+                    id,
+                    response["result"][0]["NAME"].clone(),
+                );
+
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+
+            workflow["TEMPLATE_NAME"] = templates[&id].clone();
+        }
+
+        // Разбираем DYNAMIC_1084_4128
+        let document_id = workflow["DOCUMENT_ID"]
+            .as_str()
+            .unwrap_or("")
+            .to_owned();
+
+        let parts: Vec<&str> = document_id.split('_').collect();
+
+        if parts.len() == 3 && parts[0] == "DYNAMIC" {
+            let entity_type_id = parts[1].parse::<u64>()?;
+            let item_id = parts[2].parse::<u64>()?;
+
+            let key = (entity_type_id, item_id);
+
+            if !documents.contains_key(&key) {
+                match rest_request(
+                    &client,
+                    webhook,
+                    "crm.item.get",
+                    json!({
+                        "entityTypeId": entity_type_id,
+                        "id": item_id
+                    }),
+                )
+                .await
+                {
+                    Ok(response) => {
+                        documents.insert(
+                            key,
+                            response["result"]["item"]["title"].clone(),
+                        );
+                    }
+                    Err(e) => {
+                        workflow["DOCUMENT_ERROR"] = json!(e.to_string());
+                    }
+                }
+
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+
+            workflow["DOCUMENT_TITLE"] =
+                documents.get(&key).cloned().unwrap_or(Value::Null);
+
+            workflow["ENTITY_TYPE_ID"] = json!(entity_type_id);
+            workflow["ITEM_ID"] = json!(item_id);
+
+            workflow["ENTITY_TITLE"] = entity_types
+                .get(&entity_type_id)
+                .cloned()
+                .unwrap_or(Value::Null);
+        }
+
+        println!(
+            "[{}/{}] {} | {} | {}",
+            index + 1,
+            total,
+            workflow["ENTITY_TITLE"],
+            workflow["TEMPLATE_NAME"],
+            workflow["DOCUMENT_TITLE"]
+        );
+    }
+
+    Ok(workflows)
+}
+
+
+
+
+
+
+
+
+// Сохранение дампа активных бизнес-процессов
+pub async fn dump_active_workflows(
+    webhook: &str,
+    output: impl AsRef<Path>,
+) -> Result<usize> {
+    let workflows = get_active_workflows(webhook).await?;
+    let count = workflows.len();
+
+    let data = serde_json::to_string_pretty(&workflows)?;
+
+    tokio::fs::write(output.as_ref(), data).await?;
+
+    println!("Всего активных БП: {}", count);
+    println!("Дамп сохранён: {}", output.as_ref().display());
+
+    Ok(count)
+}
+
+
+
+
+
+
+// Принудительная остановка бизнес-процесса
+pub async fn terminate_workflow(
+    webhook: &str,
+    workflow_id: &str,
+) -> Result<()> {
+    if workflow_id.trim().is_empty() {
+        bail!("Не указан ID бизнес-процесса");
+    }
+
+    let client = Client::builder()
+        .timeout(Duration::from_secs(60))
+        .build()?;
+
+    let response = rest_request(
+        &client,
+        webhook,
+        "bizproc.workflow.terminate",
+        json!({
+            "ID": workflow_id,
+            "STATUS": "Остановлен администратором"
+        }),
+    )
+    .await?;
+
+    if response["result"].as_bool() != Some(true) {
+        bail!(
+            "Не удалось остановить БП {}: {}",
+            workflow_id,
+            response
+        );
+    }
+
+    println!("БП {} успешно остановлен", workflow_id);
+
+    Ok(())
+}
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 #[cfg(test)]
 mod tests {
@@ -1461,8 +1808,8 @@ mod tests {
 use std::assert_eq;
 use std::println;
 
-    use crate::http_Proc;
-
+use crate::http_Proc;
+use crate::webhook_bzp;
     use super::*;
     use common::*;
 
@@ -1692,10 +2039,57 @@ async fn test_update_atom() {
     let departments = load_departments_from_file("deps.js").expect("Не удалось загрузить deps.js");
     update_user_departments(webhook.as_str(), "229", "132", &departments).await;
 }
+use anyhow::{anyhow, bail, Result};
 
 use crate::Pack;
 use crate::Employee;
 use crate::ADD_DUMP;
+
+
+
+
+#[tokio::test]
+#[ignore = "Требует реальный webhook Bitrix24"]
+async fn test_dump_all_active_workflows_extended() -> anyhow::Result<()> {
+    let webhook = webhook_bzp();
+    let timer = std::time::Instant::now();
+
+    let workflows =
+        get_active_workflows_extended(&webhook).await?;
+
+    let filename = format!(
+        "bizproc_active_extended_{}.json",
+        chrono::Local::now().format("%Y%m%d_%H%M%S")
+    );
+
+    tokio::fs::write(
+        &filename,
+        serde_json::to_string_pretty(&workflows)?,
+    )
+    .await?;
+
+    println!("\n========== BUSINESS PROCESSES ==========");
+    println!("Незавершённых БП: {}", workflows.len());
+    println!("Файл:             {}", filename);
+    println!("Время выполнения: {:.2?}", timer.elapsed());
+
+    Ok(())
+}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 #[tokio::test]
 async fn test_update_atom_rahman() {
     let mut pack = Pack::deserialize_from_file(ADD_DUMP).expect("msg");
@@ -1866,6 +2260,268 @@ async fn dump_diffs_process_to_file() -> Result<()>{
     }
     Ok(())
 }
+
+
+
+
+#[tokio::test]
+#[ignore = "Массовая остановка БП счетов из корзины"]
+async fn test_terminate_trash_invoice_workflows() -> anyhow::Result<()> {
+    use serde_json::{json, Value};
+    use std::collections::{HashMap, HashSet};
+    use std::time::{Duration, Instant};
+
+    const TRASH_STAGE: &str = "DT1084_48:FAIL";
+    const ENTITY_TYPE_ID: u64 = 1084;
+    const DRY_RUN: bool = false;
+
+    let timer = Instant::now();
+
+    let webhook_bizproc = webhook_bzp();
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(60))
+        .build()?;
+
+    // 1. Читаем дамп счетов
+    let data = tokio::fs::read_to_string(
+        "chain_1084.json"
+    ).await?;
+
+    let invoices: Vec<Value> = serde_json::from_str(&data)?;
+
+    // 2. Формируем словарь счетов из корзины
+    let trash: HashMap<u64, &Value> = invoices
+        .iter()
+        .filter(|item| {
+            item["entityTypeId"].as_u64() == Some(ENTITY_TYPE_ID)
+                && item["stageId"].as_str() == Some(TRASH_STAGE)
+        })
+        .filter_map(|item| {
+            Some((item["id"].as_u64()?, item))
+        })
+        .collect();
+
+    println!("Всего счетов: {}", invoices.len());
+    println!("Счетов в корзине: {}", trash.len());
+
+    // 3. Получаем актуальные незавершённые БП
+    let workflows = get_active_workflows(
+        &webhook_bizproc
+    ).await?;
+
+    println!("Всего активных БП: {}", workflows.len());
+
+    // 4. Сопоставляем счета и бизнес-процессы
+    let mut candidates = Vec::new();
+    let mut matched_invoices = HashSet::new();
+
+    for workflow in &workflows {
+        if workflow["MODULE_ID"].as_str() != Some("crm") {
+            continue;
+        }
+
+        let Some(document_id) = workflow["DOCUMENT_ID"].as_str()
+        else {
+            continue;
+        };
+
+        // DYNAMIC_1084_4034 -> 4034
+        let Some(invoice_id) = document_id
+            .strip_prefix("DYNAMIC_1084_")
+            .and_then(|id| id.parse::<u64>().ok())
+        else {
+            continue;
+        };
+
+        let Some(invoice) = trash.get(&invoice_id) else {
+            continue;
+        };
+
+        let Some(workflow_id) = workflow["ID"].as_str() else {
+            continue;
+        };
+
+        if workflow_id.is_empty() {
+            continue;
+        }
+
+        matched_invoices.insert(invoice_id);
+
+        candidates.push(json!({
+            "invoice_id": invoice_id,
+            "invoice_title": invoice["title"],
+            "stage_id": invoice["stageId"],
+            "workflow_id": workflow_id,
+            "template_id": workflow["TEMPLATE_ID"],
+            "started": workflow["STARTED"],
+            "modified": workflow["MODIFIED"]
+        }));
+    }
+
+    // 5. Сохраняем список кандидатов на остановку
+    let filename = format!(
+        "trash_workflows_{}.json",
+        chrono::Local::now().format("%Y%m%d_%H%M%S")
+    );
+
+    tokio::fs::write(
+        &filename,
+        serde_json::to_string_pretty(&candidates)?,
+    ).await?;
+
+    println!("\n========== MATCHED ==========");
+    println!("Счетов с активными БП: {}", matched_invoices.len());
+    println!("БП для проверки:      {}", candidates.len());
+    println!("Дамп кандидатов:      {}", filename);
+    println!("DRY_RUN:              {}", DRY_RUN);
+
+    let mut stopped = 0;
+    let mut skipped = 0;
+    let mut planned = 0;
+    let mut errors = 0;
+
+    // 6. Обрабатываем найденные бизнес-процессы
+    for (index, item) in candidates.iter().enumerate() {
+        let invoice_id = item["invoice_id"]
+            .as_u64()
+            .unwrap();
+
+        let workflow_id = item["workflow_id"]
+            .as_str()
+            .unwrap();
+
+        let title = item["invoice_title"]
+            .as_str()
+            .unwrap_or("");
+
+        println!(
+            "\n[{}/{}] Счёт #{}: {}",
+            index + 1,
+            candidates.len(),
+            invoice_id,
+            title
+        );
+
+        println!("БП: {}", workflow_id);
+
+        // Перепроверяем актуальную стадию счёта
+        let response = rest_request(
+            &client,
+            &webhook_bizproc,
+            "crm.item.get",
+            json!({
+                "entityTypeId": ENTITY_TYPE_ID,
+                "id": invoice_id
+            }),
+        ).await;
+
+        tokio::time::sleep(
+            Duration::from_millis(500)
+        ).await;
+
+        let response = match response {
+            Ok(response) => response,
+            Err(e) => {
+                errors += 1;
+                eprintln!("[ERROR] Проверка счёта: {}", e);
+                continue;
+            }
+        };
+
+        let current_stage = response["result"]["item"]["stageId"]
+            .as_str()
+            .unwrap_or("");
+
+        // Если счёт уже вывели из корзины — не трогаем
+        if current_stage != TRASH_STAGE {
+            skipped += 1;
+
+            println!(
+                "[SKIP] Текущая стадия: {}",
+                current_stage
+            );
+
+            continue;
+        }
+
+        // Тестовый режим без изменений
+        if DRY_RUN {
+            planned += 1;
+            println!("[DRY-RUN] БП подлежит остановке");
+            continue;
+        }
+
+        // Останавливаем бизнес-процесс
+        match terminate_workflow(
+            &webhook_bizproc,
+            workflow_id,
+        ).await {
+            Ok(_) => {
+                stopped += 1;
+                println!("[OK] БП остановлен");
+            }
+            Err(e) => {
+                errors += 1;
+                eprintln!("[ERROR] {}", e);
+            }
+        }
+
+        tokio::time::sleep(
+            Duration::from_millis(500)
+        ).await;
+    }
+
+    println!("\n========== RESULT ==========");
+    println!("Всего счетов:          {}", invoices.len());
+    println!("Счетов в корзине:      {}", trash.len());
+    println!("Счетов с активными БП: {}", matched_invoices.len());
+    println!("Найдено БП:            {}", candidates.len());
+    println!("Запланировано:         {}", planned);
+    println!("Остановлено:           {}", stopped);
+    println!("Пропущено:             {}", skipped);
+    println!("Ошибок:                {}", errors);
+    println!("DRY_RUN:               {}", DRY_RUN);
+    println!("Время выполнения:      {:.2?}", timer.elapsed());
+    println!("============================");
+
+    Ok(())
+}
+
+
+
+
+
+
+
+
+
+
+#[tokio::test]
+#[ignore = "Требует реальный webhook Bitrix24"]
+async fn test_dump_active_workflows() -> anyhow::Result<()> {
+    let webhook = webhook_bzp();
+    let timer = std::time::Instant::now();
+
+    let filename = format!(
+        "bizproc_active_{}.json",
+        chrono::Local::now().format("%Y%m%d_%H%M%S")
+    );
+
+    let count = dump_active_workflows(
+        &webhook,
+        &filename,
+    )
+    .await?;
+
+    println!("Количество БП: {}", count);
+    println!("Время выполнения: {:?}", timer.elapsed());
+
+    Ok(())
+}
+
+
+
 }
 
 ///////////////////////////////////////////    

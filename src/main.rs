@@ -598,8 +598,7 @@ fn find_dep_name_by_id(target_id: i32, lines: &[String]) -> Option<String> {
     const WEBHOOCK_PROD_CHAT__: &str = "webhook.prod";
     const WEBHOOCK_PROC__: &str = "web2";
     const WEBHOOCK_DISK__: &str = "webhook.disk";
-
-
+    const WEBHOOK_BIZPROC__: &str = "webhook_bizproc";
 
     pub fn webhook_base_test() -> String {        http_Proc::get_webhook_(WEBHOOK_TEST_BASE__)    }
 
@@ -609,6 +608,8 @@ fn find_dep_name_by_id(target_id: i32, lines: &[String]) -> Option<String> {
 
     pub fn webhook_disk() -> String {        http_Proc::get_webhook_(WEBHOOCK_DISK__)    }
 
+
+    pub fn webhook_bzp() -> String {        http_Proc::get_webhook_(WEBHOOK_BIZPROC__)    }
 
 
     
@@ -1090,8 +1091,8 @@ async fn test_pull_messages_prod_conract4_approval_dump__() -> anyhow::Result<()
     let webhook_chat = webhook_base_prod();
     let webhook_disk_url = webhook_disk();
     let col =  Collab::PAYMENTS;//Collab::PAYMENTS;
-    let start_date = chrono::DateTime::parse_from_rfc3339("2026-11-23T00:00:00+03:00")?;
-    let end_date   = chrono::DateTime::parse_from_rfc3339("2026-11-24T00:00:00+03:00")?;
+    let start_date = chrono::DateTime::parse_from_rfc3339("2026-11-26T00:00:00+03:00")?;
+    let end_date   = chrono::DateTime::parse_from_rfc3339("2026-11-27T00:00:00+03:00")?;
     let collabs = vec![
         Collab::CONTRACT_4_APPROVAL,
         Collab::CONTRACT_ARCHIVE,
@@ -1210,9 +1211,9 @@ async fn test_pull_messages_prod_collabs_dump_foreach() -> anyhow::Result<()> {
     let webhook_chat = webhook_base_prod();
     let webhook_disk_url = webhook_disk();
 
-    let start_date = chrono::DateTime::parse_from_rfc3339(        "2026-11-23T00:00:00+03:00"    )?;
+    let start_date = chrono::DateTime::parse_from_rfc3339(        "2026-11-24T00:00:00+03:00"    )?;
 
-    let end_date = chrono::DateTime::parse_from_rfc3339(          "2026-11-24T00:00:00+03:00"    )?;
+    let end_date = chrono::DateTime::parse_from_rfc3339(          "2026-11-25T00:00:00+03:00"    )?;
 
     let collabs = vec![
         Collab::CONTRACT_4_APPROVAL,
