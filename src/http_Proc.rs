@@ -1273,6 +1273,131 @@ pub async fn spawn() -> anyhow::Result<()> {
 }
 
 
+
+pub async fn pull_messages_for_period(
+    client: Client,
+    webhook_url: &str,
+    dialog_id: &str,
+    latest_id: u64,
+    start_date: chrono::DateTime<chrono::FixedOffset>,
+    end_date: chrono::DateTime<chrono::FixedOffset>,
+) -> anyhow::Result<Vec<ExtractedMessage>> {
+    let mut cursor = i64::try_from(latest_id)?
+        .checked_add(1)
+        .context("Переполнение ID")?;
+
+    let mut result = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut page_number = 0u32;
+
+    loop {
+        page_number += 1;
+
+        let raw = pull_messages_raw(
+            client.clone(),
+            webhook_url,
+            dialog_id,
+            cursor,
+            50,
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+
+        // Проверяем ошибки REST API.
+        if let Some(error) = raw.get("error") {
+            anyhow::bail!(
+                "Bitrix24: {} — {}",
+                error,
+                raw["error_description"]
+            );
+        }
+
+        let raw_messages = raw["result"]["messages"]
+            .as_array()
+            .context("Нет result.messages в ответе Bitrix24")?;
+
+        if raw_messages.is_empty() {
+            break;
+        }
+
+        // Курсор вычисляем по исходному ответу,
+        // включая системные сообщения.
+        let mut min_id = cursor;
+        let mut reached_start = false;
+
+        for msg in raw_messages {
+            let id = msg["id"]
+                .as_i64()
+                .context("Некорректный ID сообщения")?;
+
+            let date = chrono::DateTime::parse_from_rfc3339(
+                msg["date"]
+                    .as_str()
+                    .context("Не найдена дата сообщения")?,
+            )?;
+
+            min_id = min_id.min(id);
+
+            if date < start_date {
+                reached_start = true;
+            }
+        }
+
+        let messages = extract_messages_from_json(&raw);
+
+        let before = result.len();
+
+        for msg in messages {
+            if msg.date >= start_date
+                && msg.date < end_date
+                && seen.insert(msg.id)
+            {
+                result.push(msg);
+            }
+        }
+
+        println!(
+            "[{}] Страница: {}, получено: {}, \
+             добавлено: {}, следующий LAST_ID: {}",
+            dialog_id,
+            page_number,
+            raw_messages.len(),
+            result.len() - before,
+            min_id
+        );
+
+        if reached_start {
+            break;
+        }
+
+        // Защита от бесконечного цикла.
+        if min_id >= cursor {
+            anyhow::bail!(
+                "Пагинация остановилась: LAST_ID={}",
+                cursor
+            );
+        }
+
+        cursor = min_id;
+
+        tokio::time::sleep(
+            std::time::Duration::from_millis(300)
+        ).await;
+    }
+
+    result.sort_by_key(|msg| msg.id);
+
+    println!(
+        "[{}] Всего страниц: {}, сообщений: {}",
+        dialog_id,
+        page_number,
+        result.len()
+    );
+
+    Ok(result)
+}
+
+
 async fn send_to_decode(text: &str) -> Result<String, Box<dyn Error>> {
     let client = reqwest::Client::new();
     let response = client
@@ -2253,7 +2378,9 @@ async fn dump_diffs_process_to_file() -> Result<()>{
     let docs_id = 1078;
     let chains_id =  1092;
     let accs_id = 1084;
-    let v_proc = vec! [docs_id, chains_id, accs_id];
+    let accs_id_test = 1134;
+    let docs_id_test = 1140;
+    let v_proc = vec! [docs_id, chains_id, accs_id, accs_id_test, docs_id_test];
     for item in v_proc {
         let count = export_smart_process_to_json(&webhook, item, format!("chain_{}.json", item)).await?;
         println!("✅ Выгружено {count} элементов в chain_{item}.json");    

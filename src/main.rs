@@ -1085,14 +1085,117 @@ mod tests {
         Ok(())
     }
 
+
 #[tokio::test]
 #[ignore = "требует реальный webhook и доступ к Bitrix24"]
 async fn test_pull_messages_prod_conract4_approval_dump__() -> anyhow::Result<()> {
     let webhook_chat = webhook_base_prod();
     let webhook_disk_url = webhook_disk();
+    let client = Client::new();
+
+    let col = Collab::PAYMENTS;
+
+    let start_date = chrono::DateTime::parse_from_rfc3339(
+        "2026-12-09T00:00:00+03:00"
+    )?;
+
+    let end_date = chrono::DateTime::parse_from_rfc3339(
+        "2026-12-18T00:00:00+03:00"
+    )?;
+
+    let dialog_id = CHATS_ID
+        .get(&col)
+        .copied()
+        .expect("COLLAB not found");
+
+    let latest_id = http_Proc::get_last_id_for_collab(
+        col,
+        client.clone(),
+        webhook_chat.as_str(),
+    )
+    .await?;
+
+    println!("\nLAST ID IN {}: {}\n", col.title(), latest_id);
+
+    // Получаем все сообщения за период с пагинацией.
+    let filtered = http_Proc::pull_messages_for_period(
+        client.clone(),
+        webhook_chat.as_str(),
+        dialog_id,
+        latest_id,
+        start_date,
+        end_date,
+    )
+    .await?;
+
+    println!("Получено сообщений: {}", filtered.len());
+
+    // Сохраняем JSON-дамп.
+    std::fs::write(
+        format!("{}_filtered.json", col.title()),
+        serde_json::to_string_pretty(&filtered)?,
+    )?;
+
+    // Единая папка для всех вложений.
+    let dir = std::path::Path::new("downloads_filtered");
+    tokio::fs::create_dir_all(dir).await?;
+
+    let mut downloaded = 0u32;
+    let mut failed = 0u32;
+
+    for msg in &filtered {
+        if msg.attaches.is_empty() {
+            continue;
+        }
+
+        println!(
+            "Сообщение ID::{} от {} имеет {} вложений",
+            msg.id,
+            msg.date,
+            msg.attaches.len()
+        );
+
+        for &file_id in &msg.attaches {
+            match http_Proc::download_disk_file(
+                webhook_disk_url.as_str(),
+                file_id as u64,
+                dir,
+            )
+            .await
+            {
+                Ok(path) => {
+                    println!("  ✓ Скачан: {}", path.display());
+                    downloaded += 1;
+                }
+                Err(e) => {
+                    eprintln!(
+                        "  ✗ Ошибка скачивания ID::{}: {}",
+                        file_id,
+                        e
+                    );
+                    failed += 1;
+                }
+            }
+        }
+    }
+
+    println!("\nИтог:");
+    println!("Сообщений: {}", filtered.len());
+    println!("Скачано: {}", downloaded);
+    println!("Ошибок: {}", failed);
+
+    Ok(())
+}
+
+
+#[tokio::test]
+#[ignore = "требует реальный webhook и доступ к Bitrix24"]
+async fn test_pull_messages_prod_conract4_approval_dump______() -> anyhow::Result<()> {
+    let webhook_chat = webhook_base_prod();
+    let webhook_disk_url = webhook_disk();
     let col =  Collab::PAYMENTS;//Collab::PAYMENTS;
-    let start_date = chrono::DateTime::parse_from_rfc3339("2026-11-26T00:00:00+03:00")?;
-    let end_date   = chrono::DateTime::parse_from_rfc3339("2026-11-27T00:00:00+03:00")?;
+    let start_date = chrono::DateTime::parse_from_rfc3339("2026-12-09T00:00:00+03:00")?;
+    let end_date   = chrono::DateTime::parse_from_rfc3339("2026-12-18T00:00:00+03:00")?;
     let collabs = vec![
         Collab::CONTRACT_4_APPROVAL,
         Collab::CONTRACT_ARCHIVE,
